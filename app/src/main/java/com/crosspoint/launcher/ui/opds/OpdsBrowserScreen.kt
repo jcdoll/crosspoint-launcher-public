@@ -181,6 +181,7 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                         val terms = values["query"] ?: values["q"] ?: values["searchTerms"].orEmpty()
                         val path = repo.resolveSearchPath(selectedServer, page.path, template, terms, values)
                         val result = repo.fetchFeed(selectedServer, path)
+                        repo.rememberSearch(selectedServer, values)
                         history.add(Page(result.url, result.searchTemplate ?: template))
                         feed = result
                         searching = false
@@ -189,7 +190,14 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                 fields.forEachIndexed { index, field -> item {
                     val focus = remember { FocusRequester() }
                     val label = if (field in listOf("q", "query", "searchTerms")) "Search terms" else field.replaceFirstChar(Char::uppercase)
-                    BodyText(label, size = 14)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BodyText(label, Modifier.weight(1f), size = 14)
+                        if (!searchValues[field].isNullOrEmpty()) {
+                            Pressable({ searchValues.remove(field); focus.requestFocus() }) {
+                                BodyText("Clear", Modifier.padding(8.dp))
+                            }
+                        }
+                    }
                     BasicTextField(
                         searchValues[field].orEmpty(), { searchValues[field] = it }, singleLine = true,
                         textStyle = TextStyle(color = colors.onBackground, fontSize = 18.sp),
@@ -203,6 +211,28 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                     if (index == 0) LaunchedEffect(Unit) { focus.requestFocus() }
                 } }
                 item { Action("Search", ::submit) }
+                item {
+                    var recent by remember(selectedServer, template) {
+                        mutableStateOf(repo.recentSearches(selectedServer).filter { fields.containsAll(it.keys) })
+                    }
+                    if (recent.isNotEmpty()) Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            BodyText("Recent searches", Modifier.weight(1f), weight = FontWeight.Bold, size = 16)
+                            Pressable({ repo.clearSearches(selectedServer); recent = emptyList() }) {
+                                BodyText("Clear history", Modifier.padding(10.dp))
+                            }
+                        }
+                        recent.forEach { query ->
+                            val text = if (fields.size == 1) query.values.first()
+                                else query.entries.joinToString { (key, term) -> "$key: $term" }
+                            Action(text) {
+                                searchValues.clear()
+                                searchValues.putAll(query)
+                                submit()
+                            }
+                        }
+                    }
+                }
             } else if (selectedBook != null) {
                 val entry = selectedBook
                 item { BookInfo(entry, selectedServer, repo) }
@@ -255,7 +285,10 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                     }
                     current.nextUrl?.let { item { Action("Next page") { load(it, false) } } }
                     current.lastUrl?.let { item { Action("Last page") { load(it, false) } } }
-                    if (current.entries.isEmpty()) item { BodyText("No entries", muted = true, size = 14) }
+                    if (current.entries.isEmpty()) item {
+                        BodyText("No entries", muted = true, size = 14)
+                        if (history.lastOrNull()?.search != null) Action("Search again") { searching = true }
+                    }
                 }
             }
         }
