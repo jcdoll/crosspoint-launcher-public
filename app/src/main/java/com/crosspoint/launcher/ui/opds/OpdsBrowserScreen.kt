@@ -42,7 +42,16 @@ import com.crosspoint.launcher.ui.icons.LucideIcon
 import com.crosspoint.launcher.ui.theme.CrossPointTheme
 import kotlinx.coroutines.*
 
-private class Page(val path: String, val search: String?) {
+private fun searchFields(template: String): List<String> =
+    Regex("\\{([^}]+)\\}").findAll(template).flatMap {
+        it.groupValues[1].trimStart('?', '&', '+', '#', '/', '.', ';').split(',').asSequence()
+    }.map { it.removeSuffix("?").removeSuffix("*").substringBefore(':') }
+        .filter { it !in listOf("count", "startIndex", "startPage", "language", "inputEncoding", "outputEncoding") }.toList().distinct().ifEmpty { listOf("searchTerms") }
+
+private class Page(val path: String, val search: String?, val label: String? = null) {
+    // Publication details can omit the feed heading and use a different download link.
+    var selectedRow: OpdsEntry? = null
+    var sourceBook: OpdsEntry? = null
     val scroll = LazyListState()
 }
 
@@ -85,15 +94,21 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
         require(Uri.parse(href).scheme in listOf("https", "http")) { "Unsupported catalog link" }
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(href)))
     }
-    fun load(path: String, push: Boolean) {
+    fun load(path: String, push: Boolean, label: String? = null) {
         val selected = server ?: return
         searching = false
         work("Loading…") {
             val result = repo.fetchFeed(selected, path)
-            val page = Page(result.url.ifBlank { path }, result.searchTemplate ?: history.lastOrNull()?.search)
-            if (push || history.isEmpty()) history.add(page)
-            else if (page.path != history.last().path) history[history.lastIndex] = page
-            feed = result; book = null
+            val previous = history.lastOrNull()
+            val page = Page(result.url.ifBlank { path }, result.searchTemplate ?: previous?.search,
+                if (push) label else previous?.label)
+            if (push || previous == null) {
+                previous?.sourceBook = book
+                history.add(page)
+            } else if (page.path != previous.path) history[history.lastIndex] = page
+            feed = result
+            book = history.last().sourceBook
+            history.last().sourceBook = null
         }
     }
     fun back() {
@@ -109,7 +124,30 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
     fun follow(link: OpdsLink) {
         if (link.mediaType.contains("html")) {
             try { external(link.href) } catch (e: Exception) { error = e.message }
-        } else load(link.href, true)
+        } else {
+            val section = feed?.entries?.find { it.type == OpdsEntry.Type.NAVIGATION && it.href == link.href }
+            load(link.href, true, section?.title ?: link.title.takeIf { it.isNotBlank() })
+        }
+    }
+    fun showBook(entry: OpdsEntry) {
+        val selected = server ?: return
+        history.lastOrNull()?.selectedRow = entry
+        book = entry
+        if (entry.selfHref != null) work("Loading details...") { book = repo.publication(selected, entry) }
+    }
+    fun related(term: String, field: String) {
+        val selected = server ?: return
+        val page = history.lastOrNull() ?: return
+        val template = page.search ?: return
+        work("Searching...") {
+            val specific = field in searchFields(template)
+            val path = repo.resolveSearchPath(selected, page.path, template, if (specific) "" else term, mapOf(field to term))
+            val result = repo.fetchFeed(selected, path)
+            page.sourceBook = book
+            history.add(Page(result.url, result.searchTemplate ?: template, term))
+            feed = result
+            book = null
+        }
     }
     fun acquire(entry: OpdsEntry, link: OpdsLink) {
         val selected = server ?: return
@@ -145,7 +183,7 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
     BackHandler { back() }
 
     Column(Modifier.fillMaxSize().imePadding().padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding())) {
-        ScreenHeader(if (searching) "Search catalog" else book?.title ?: feed?.title ?: server?.name ?: "OPDS Browser", { back() }) {
+        ScreenHeader(if (searching) "Search catalog" else book?.title ?: history.lastOrNull()?.label ?: feed?.title ?: server?.name ?: "OPDS Browser", { back() }) {
             if (showLayout) {
                 HeaderIconButton(if (grid) "rows_3" else "layout_grid", onClick = {
                     grid = !grid
@@ -189,10 +227,7 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                 }
             } else if (searching) {
                 val template = history.lastOrNull()?.search.orEmpty()
-                val fields = Regex("\\{([^}]+)\\}").findAll(template).flatMap {
-                    it.groupValues[1].trimStart('?', '&', '+', '#', '/', '.', ';').split(',').asSequence()
-                }.map { it.removeSuffix("?").removeSuffix("*").substringBefore(':') }
-                    .filter { it !in listOf("count", "startIndex", "startPage", "language", "inputEncoding", "outputEncoding") }.toList().distinct().ifEmpty { listOf("searchTerms") }
+                val fields = searchFields(template)
                 fields.forEach { field -> item {
                     BodyText(if (field in listOf("q", "query", "searchTerms")) "Search catalog" else field.replaceFirstChar(Char::uppercase), size = 14)
                     BasicTextField(searchValues[field].orEmpty(), { searchValues[field] = it }, singleLine = true,
@@ -224,6 +259,28 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                 itemsIndexed(entry.links.filter { it.acquisition == null && !it.hasRel("self") && !it.hasRel("http://opds-spec.org/image") && !it.hasRel("http://opds-spec.org/image/thumbnail") }) { _, link ->
                     Action(link.title.ifBlank { link.rels.firstOrNull()?.substringAfterLast('/') ?: "Related catalog" }) { follow(link) }
                 }
+                val page = history.lastOrNull()
+                val fields = page?.search?.let(::searchFields).orEmpty()
+                val general = fields.any { it in listOf("q", "query", "searchTerms") }
+                fun linked(name: String) = entry.links.any { it.acquisition == null && it.title == name }
+                if (general || "author" in fields) {
+                    items(entry.authors.filterNot(::linked)) { author ->
+                        Action("More by $author") { related(author, "author") }
+                    }
+                }
+                if (entry.series.isNotBlank() && !linked(entry.series) && (general || "series" in fields)) {
+                    item { Action("Search series: " + entry.series) { related(entry.series, "series") } }
+                }
+                // Keep the catalog's order. Adjacent titles need not be consecutive volumes.
+                val row = page?.selectedRow
+                if (row != null) {
+                    val (previous, next) = feed?.neighbors(row) ?: (null to null)
+                    if (previous != null || next != null) {
+                        item { BodyText(row.heading.ifBlank { page.label ?: "In this list" }, weight = FontWeight.Bold, size = 16) }
+                        if (previous != null) item { Action("Previous: " + previous.title) { showBook(previous) } }
+                        if (next != null) item { Action("Next: " + next.title) { showBook(next) } }
+                    }
+                }
                 if (actions.isEmpty()) item {
                     BodyText("No download is offered. Check the catalog links or your shelf.", muted = true, size = 14)
                     Action("Open publication in browser / compatible app") {
@@ -239,10 +296,7 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                     current.prevUrl?.let { item { Action("Previous page") { load(it, false) } } }
                     catalogRows(current.entries, columns, showLayout && grid, covers, selectedServer) { entry ->
                         if (entry.type == OpdsEntry.Type.NAVIGATION) follow(entry.links.firstOrNull() ?: OpdsLink(entry.href))
-                        else {
-                            book = entry
-                            if (entry.selfHref != null) work("Loading details…") { book = repo.publication(selectedServer, entry) }
-                        }
+                        else showBook(entry)
                     }
                     current.nextUrl?.let { item { Action("Next page") { load(it, false) } } }
                     current.lastUrl?.let { item { Action("Last page") { load(it, false) } } }
