@@ -54,7 +54,8 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
     val scope = rememberCoroutineScope()
     var server by remember { mutableStateOf(servers.singleOrNull()) }
     val covers = remember(server) { CatalogCovers(repo) }
-    var grid by remember { mutableStateOf(true) }
+    var layout by remember { mutableStateOf(CatalogLayout.read(context)) }
+    var choosingLayout by remember { mutableStateOf(false) }
     val history = remember { mutableStateListOf<Page>() }
     var feed by remember { mutableStateOf<OpdsFeed?>(null) }
     var book by remember { mutableStateOf<OpdsEntry?>(null) }
@@ -134,8 +135,9 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
     val selectedServer = server
     val selectedBook = book
     val showLayout = book == null && !searching && busy == null && error == null &&
-        feed?.entries?.any { it.type == OpdsEntry.Type.BOOK && it.thumbnailHref != null } == true
-    val columns = if (showLayout && grid) (LocalConfiguration.current.screenWidthDp / 152).coerceAtLeast(2) else 1
+        feed?.entries?.any { it.type == OpdsEntry.Type.BOOK } == true
+    val width = LocalConfiguration.current.screenWidthDp
+    val columns = layout.columns(width)
     val list = if (book == null && !searching && error == null) history.lastOrNull()?.scroll else null
     // Paged rows can recompose after these states change; capture the values for this frame.
     val busyMessage = busy
@@ -147,10 +149,21 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
     Column(Modifier.fillMaxSize().imePadding().padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding())) {
         ScreenHeader(if (searching) "Search catalog" else book?.title ?: feed?.title ?: server?.name ?: "OPDS Browser", { back() }) {
             if (showLayout) {
-                HeaderIconButton(if (grid) "rows_3" else "layout_grid", onClick = {
-                    grid = !grid
-                    list?.requestScrollToItem(0)
-                }, modifier = Modifier.semantics { contentDescription = if (grid) "List view" else "Cover grid" })
+                HeaderIconButton(layout.view.icon, { choosingLayout = true },
+                    Modifier.semantics { contentDescription = "Book display" })
+                if (choosingLayout) LayoutDialog(layout, { choosingLayout = false }) { next ->
+                    val entries = feed?.entries.orEmpty()
+                    // Headers have no entry key. Keep their offset above the first visible book.
+                    val top = list?.layoutInfo?.visibleItemsInfo?.firstOrNull { it.key is Int }
+                    val anchor = top?.key as? Int
+                    if (anchor != null && next != layout) {
+                        val shift = rowFor(entries, next.columns(width), anchor) - rowFor(entries, columns, anchor)
+                        if (shift != 0) list.requestScrollToItem(list.firstVisibleItemIndex + shift)
+                    }
+                    layout = next
+                    next.save(context)
+                    choosingLayout = false
+                }
             }
             if (history.lastOrNull()?.search != null && book == null && !searching && busyMessage == null && failureMessage == null) {
                 Pressable(onClick = { searching = true }) {
@@ -237,7 +250,7 @@ fun OpdsBrowserScreen(servers: List<OpdsServer>, repo: OpdsRepository, onBooksCh
                     if (current.currentPage > 0) item { BodyText("Page ${current.currentPage}" + if (current.totalPages > 0) " of ${current.totalPages}" else "", muted = true, size = 13) }
                     current.firstUrl?.let { item { Action("First page") { load(it, false) } } }
                     current.prevUrl?.let { item { Action("Previous page") { load(it, false) } } }
-                    catalogRows(current.entries, columns, showLayout && grid, covers, selectedServer) { entry ->
+                    catalogRows(current.entries, columns, layout, covers, selectedServer) { entry ->
                         if (entry.type == OpdsEntry.Type.NAVIGATION) follow(entry.links.firstOrNull() ?: OpdsLink(entry.href))
                         else {
                             book = entry
